@@ -46,6 +46,9 @@ program of its console.
 - 1080p in the dock, 720p handheld. Portrait mode. Dark theme when the console's is.
 - Touch with pinch to zoom, the on-screen keyboard, a file picker for
   uploads (the SD card), downloads to `/switch/chromium-nx/Downloads`.
+- Interface in English, Simplified or Traditional Chinese: follows the
+  console, or set in Settings. Edit `/switch/chromium-nx/lang/*.txt` on the
+  SD card to change the wording.
 - Right-click with ZR where the left stick's pointer is; "Save link as"
   saves straight to the Downloads folder.
 - A USB keyboard types into the page.

@@ -41,6 +41,21 @@ if [ ! -e "$IMAGE" ] || [ "$0" -nt "$IMAGE" ] || [ $CHROMIUM -nt "$IMAGE" ]; the
 	# these, and they have to be there.
 	mkdir -p "$ROOT"/{proc,sys,dev,tmp,run,root,lib,etc/ssl/certs,usr/lib,usr/share/gx,usr/share/fonts}
 	cp -r /usr/lib/chromium "$ROOT/usr/lib/" || exit 1
+	# Debian's chromium-common ships only en-US; the Chinese UI resources
+	# live in chromium-l10n, whose version is tied to the amd64 chromium and
+	# cannot be installed alongside the arm64 one. Extract the paks from the
+	# package instead: they are plain data, shared by all architectures.
+	L10N_TMP=$(mktemp -d)
+	if (cd "$L10N_TMP" && apt-get download chromium-l10n) >/dev/null 2>&1; then
+		for deb in "$L10N_TMP"/chromium-l10n*.deb; do
+			dpkg-deb -x "$deb" "$L10N_TMP/x" 2>/dev/null || continue
+			mkdir -p "$ROOT/usr/lib/chromium/locales"
+			cp "$L10N_TMP"/x/usr/lib/chromium/locales/zh-CN.pak \
+			   "$L10N_TMP"/x/usr/lib/chromium/locales/zh-TW.pak \
+			   "$ROOT/usr/lib/chromium/locales/" 2>/dev/null || true
+		done
+	fi
+	rm -rf "$L10N_TMP"
 
 	# Every library the binary is linked against, and the ones NSS loads
 	# by name at run time.

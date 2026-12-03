@@ -1,0 +1,170 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - 'gx/build-chromium.sh'
+      - 'gx/build-pc.sh'
+      - 'gx/build-lkl.sh'
+      - 'gx/docker/**'
+      - 'gx/guest/**'
+      - '.github/workflows/build.yml'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache the LKL source tree (2 GB clone)
+        id: lkl
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/work/linux
+          key: lkl-source-v1
+
+      - name: Clone LKL if needed
+        if: steps.lkl.outputs.cache-hit != 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: lkl/linux
+          path: ${{ runner.temp }}/work/linux
+
+      - name: Build the PC container
+        run: docker build -t cnx-pc -f gx/docker/Dockerfile .
+
+      - name: Build LKL, gx and the Chromium image
+        run: |
+          WORK="$RUNNER_TEMP/work"
+          docker run --rm -v "$PWD":/project -v "$WORK":"$WORK" \
+            -e LINUX="$WORK/linux" -e OUT="$WORK/gx-out" cnx-pc bash -c '
+              set -e
+              cd /project
+              bash gx/build-lkl.sh
+              NO_TESTS=1 bash gx/build-pc.sh
+              NO_TESTS=1 bash gx/build-chromium.sh            '
+
+      - name: Check the image
+        run: |
+          OUT="$RUNNER_TEMP/work/gx-out"
+          missing=
+          for f in chromium-full-switch.ext4 chromium-full.cmd profile.ext4.gz \
+                   egl.list gles.list sysroot/lib/libgxvideo.so; do
+            [ -e "$OUT/$f" ] || missing="$missing $f"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing from the Chromium image:$missing."
+            exit 1
+          fi
+
+      - name: Upload for the console jobs
+        uses: actions/upload-artifact@v7
+        with:
+          name: chromium-image
+          retention-days: 90
+          path: |
+            ${{ runner.temp }}/work/gx-out/chromium-full-switch.ext4
+            ${{ runner.temp }}/work/gx-out/chromium-full.cmd
+            ${{ runner.temp }}/work/gx-out/profile.ext4.gz
+            ${{ runner.temp }}/work/gx-out/egl.list
+            ${{ runner.temp }}/work/gx-out/gles.list
+            ${{ runner.temp }}/work/gx-out/sysroot
+
+  console:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - console: nx1
+            image: devkitpro/devkita64:latest
+          - console: nx2
+            image: ounce-devkit:local
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download the Chromium image
+        uses: actions/download-artifact@v8
+        with:
+          name: chromium-image
+          path: ${{ runner.temp }}/work/gx-out
+
+      - name: Cache the LKL source tree
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/work/linux
+          key: lkl-source-v1
+
+      - name: Lay out the work directory
+        run: |
+          WORK="$RUNNER_TEMP/work"
+          mkdir -p "$WORK"
+          if [ ! -d "$WORK/linux/.git" ]; then
+            git clone --depth 1 https://github.com/lkl/linux.git "$WORK/linux"
+          fi
+          platform="$WORK/linux-${{ matrix.console }}"
+          [ -d "$platform/.git" ] || git clone -q "$WORK/linux" "$platform"
+
+      - name: Build ounce-devkit image (nx2 only)
+        if: matrix.console == 'nx2'
+        run: |
+          git clone --depth 1 https://github.com/ouncebrew/ounce-devkit.git "$RUNNER_TEMP/ounce-devkit"
+          docker build -t ounce-devkit:local "$RUNNER_TEMP/ounce-devkit"
+
+      - name: Build the NRO
+        run: |
+          WORK="$RUNNER_TEMP/work"
+          docker run --rm -v "$PWD":/project -v "$WORK":"$WORK" \
+            -e SWITCH2='${{ matrix.console == 'nx2' && '1' || '' }}' \
+            -e LINUX="$WORK/linux-${{ matrix.console }}" \
+            -e OUT="$WORK/gx-${{ matrix.console }}" \
+            -e PC_OUT="$WORK/gx-out" \
+            '${{ matrix.image }}' \
+            bash -c '
+              set -e
+              export DEVKITPRO=/opt/devkitpro
+              export PATH=$DEVKITPRO/devkitA64/bin:$DEVKITPRO/tools/bin:$PATH
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends \
+                flex bison bc libelf-dev cpio rsync build-essential python3
+              bash /project/gx/build-nx.sh
+            '
+
+      - name: Upload the SD-card folder
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.console }}
+          retention-days: 1
+          path: gx/dist-nx${{ matrix.console == 'nx2' && '2' || '' }}/
+
+  release:
+    needs: console
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download both console builds
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/dist
+      - name: Assemble the release
+        run: |
+          DIST="$RUNNER_TEMP/dist"
+          mkdir -p gx/dist-nx/switch/chromium-nx gx/dist-nx2/switch/chromium-nx
+          cp -a "$DIST/dist-nx1/switch/chromium-nx/." gx/dist-nx/switch/chromium-nx/
+          cp -a "$DIST/dist-nx2/switch/chromium-nx/." gx/dist-nx2/switch/chromium-nx/
+          python3 scripts/release.py --dry-run
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "${GITHUB_REF_NAME}" gx/dist-release/* --generate-notes
